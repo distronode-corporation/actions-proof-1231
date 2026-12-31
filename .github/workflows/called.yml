@@ -1,0 +1,9 @@
+name: called
+on: workflow_call
+permissions: {}
+jobs:
+  inner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - run: echo "PROBE called for $GITHUB_EVENT_NAME"

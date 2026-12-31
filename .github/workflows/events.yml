@@ -1,0 +1,21 @@
+name: events
+on:
+  schedule: [{cron: '*/5 * * * *'}]
+  issues:
+  issue_comment:
+  pull_request:
+  pull_request_review:
+  pull_request_review_comment:
+  release:
+  merge_group:
+  push: {branches: [main], tags: ['v*']}
+permissions: {}
+jobs:
+  seen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - run: echo "PROBE event=$GITHUB_EVENT_NAME"
+  called:
+    permissions: {contents: read}
+    uses: ./.github/workflows/called.yml
