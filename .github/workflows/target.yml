@@ -3,6 +3,8 @@ run-name: "target #${{ github.event.pull_request.number }} at ${{ github.event.p
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
+  pull_request:
+  push:
 permissions: {}
 jobs:
   review_quiet:
@@ -18,20 +20,7 @@ jobs:
         env:
           ENV_DUMMY: ${{ secrets.ENV_DUMMY }}
           REPO_DUMMY: ${{ secrets.REPO_DUMMY }}
-        run: echo "PROBE file=MAIN case=review_quiet ref=$GITHUB_REF env_secret_length=${#ENV_DUMMY} repo_secret_length=${#REPO_DUMMY}"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: The pull request's files go into a folder of their own
-        env:
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          git fetch -q --no-tags origin "refs/pull/$PR/head"
-          git worktree add -q --detach pr "$HEAD_SHA"
-          echo "LAYOUT root=$(git rev-parse HEAD) sha=$GITHUB_SHA pr=$(git -C pr rev-parse HEAD) head=$HEAD_SHA"
-          echo "LAYOUT root_marker=$(cat MARKER) pr_marker=$(cat pr/MARKER)"
+        run: echo "PROBE file=BRANCH case=review_quiet ref=$GITHUB_REF env_secret_length=${#ENV_DUMMY} repo_secret_length=${#REPO_DUMMY}"
 
   review_deploys:
     runs-on: ubuntu-24.04
@@ -44,4 +33,4 @@ jobs:
         env:
           ENV_DUMMY: ${{ secrets.ENV_DUMMY }}
           REPO_DUMMY: ${{ secrets.REPO_DUMMY }}
-        run: echo "PROBE file=MAIN case=review_deploys ref=$GITHUB_REF env_secret_length=${#ENV_DUMMY} repo_secret_length=${#REPO_DUMMY}"
+        run: echo "PROBE file=BRANCH case=review_deploys ref=$GITHUB_REF env_secret_length=${#ENV_DUMMY} repo_secret_length=${#REPO_DUMMY}"
