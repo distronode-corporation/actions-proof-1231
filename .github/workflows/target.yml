@@ -1,47 +1,187 @@
-name: target
-run-name: "target #${{ github.event.pull_request.number }} at ${{ github.event.pull_request.head.sha }}"
+# SPDX-FileCopyrightText: Distronode Corporation
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: Claude review
+# Names the pull request, so that a run can find the earlier ones of the same one.
+run-name: "Claude review of #${{ github.event.pull_request.number }}"
+
+# Claude reads every push to a pull request and comments on what it finds. The review
+# rules are in REVIEW.md. It can look up library documentation through Context7.
+#
+# It cannot change code: the job's token reads the repository and writes pull request
+# comments, and the session can only read the checkout and the pull request, look up
+# documentation and place inline comments. The last step posts its summary. No Claude
+# GitHub app is installed; the comments come from github-actions[bot].
+#
+# It runs from main, whatever the pull request changes: GitHub takes this file, and the checkout
+# in the workspace, from the default branch for `pull_request_target`. The sign-in token is in the
+# environment `claude-review`, which admits only main, so no other branch and no changed copy of
+# this file can read it. The pull request's files are put in `pr/`, to be read and never run. A
+# change to this file or to REVIEW.md is therefore first used after its merge.
+#
+# GitHub blocks `pull_request_target` in a public repository until an Actions policy says
+# otherwise. Two policies are needed: one that allows this file only that event, and one that
+# keeps the event away from every other file, because the first one alone ends the block for all.
+#
+# Skipped: drafts, bots, pull requests from forks, and those into another branch than main (the
+# action reads Claude's settings from the branch a pull request goes into). The action also
+# refuses anyone without write access to the repository.
+#
+# This check is advisory. It also fails when the Claude account's usage limit is reached,
+# so no ruleset should require it. Its inline comments open review threads, which must be
+# resolved before a merge like any other reviewer's.
+#
+# The organization allows only listed actions. anthropics/claude-code-action is on that
+# list, and so is oven-sh/setup-bun at the one commit that action uses. An update of the
+# action that changes its setup-bun commit needs that entry updated first, or the job
+# cannot start.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  # Only main's own files run, and the pull request's are read as text (see above).
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, synchronize, reopened, ready_for_review]
+
 permissions: {}
+
+# A newer push makes the running review out of date. A re-run has a group of its own, so
+# re-running an old review never cancels the current one. GitHub can start two pushes made
+# seconds apart in the wrong order, which cancels the newer one: re-run that one then.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}-${{ github.run_attempt == 1 && 'push' || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
-  review_quiet:
+  review:
+    name: claude review
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      github.event.pull_request.user.type != 'Bot' &&
+      !endsWith(github.actor, '[bot]')
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     environment:
       name: claude-review
-      deployment: false
+      deployment: false # the pull request is not deployed anywhere
+    # Two runs on one commit (a re-run and a reopened pull request) go one after the other,
+    # because each counts the comments it added.
+    concurrency:
+      group: claude-review-commit-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
     permissions:
-      contents: read
+      contents: read # the checkout
+      pull-requests: write # the review comments
+      actions: read # which commits earlier runs of this workflow reviewed
+    env:
+      # Keeps the sign-in token out of the environment of the commands Claude runs, and runs
+      # them in their own process namespace. Claude does not start without bubblewrap then.
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
     steps:
-      - name: Probe
+      # A re-run keeps the commit it was started for.
+      - name: Stop when the pull request has moved on
         env:
-          ENV_DUMMY: ${{ secrets.ENV_DUMMY }}
-          REPO_DUMMY: ${{ secrets.REPO_DUMMY }}
-        run: echo "PROBE file=MAIN case=review_quiet ref=$GITHUB_REF env_secret_length=${#ENV_DUMMY} repo_secret_length=${#REPO_DUMMY}"
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)" = "$HEAD_SHA" || {
+            echo "::error::$HEAD_SHA is no longer the head of this pull request"
+            exit 1
+          }
+
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 0 # the diff since the last reviewed commit
           persist-credentials: false
-      - name: The pull request's files go into a folder of their own
+
+      # The repository is public, so this needs no credential. Nothing in `pr/` is ever run.
+      - name: Put the pull request's files in pr/
         env:
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git fetch -q --no-tags origin "refs/pull/$PR/head"
-          git worktree add -q --detach pr "$HEAD_SHA"
-          echo "LAYOUT root=$(git rev-parse HEAD) sha=$GITHUB_SHA pr=$(git -C pr rev-parse HEAD) head=$HEAD_SHA"
-          echo "LAYOUT root_marker=$(cat MARKER) pr_marker=$(cat pr/MARKER)"
+          git fetch --quiet --no-tags origin "refs/pull/$PR/head"
+          git worktree add --quiet --detach pr "$HEAD_SHA"
 
-  review_deploys:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    environment: claude-review
-    permissions:
-      contents: read
-    steps:
-      - name: Probe
+      # The newest commit of this pull request whose review finished. A run succeeds only after its
+      # summary is posted, so a cancelled or failed review does not count and its changes are
+      # read by the next one. A commit that a force push dropped does not count either. Empty
+      # means that nothing was reviewed yet, or that GitHub did not answer: review it all.
+      - name: Find the last reviewed commit
+        id: reviewed
         env:
-          ENV_DUMMY: ${{ secrets.ENV_DUMMY }}
-          REPO_DUMMY: ${{ secrets.REPO_DUMMY }}
-        run: echo "PROBE file=MAIN case=review_deploys ref=$GITHUB_REF env_secret_length=${#ENV_DUMMY} repo_secret_length=${#REPO_DUMMY}"
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TITLE: "Claude review of #${{ github.event.pull_request.number }}"
+        run: |
+          last=
+          for sha in $(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/target.yml/runs" \
+            -f event=pull_request_target -f branch="$HEAD_REF" -f status=success -f per_page=50 \
+            --jq '.workflow_runs[] | select(.display_title == env.TITLE) | .head_sha'); do
+            if git merge-base --is-ancestor "$sha" "$HEAD_SHA" 2>/dev/null; then
+              last=$sha
+              break
+            fi
+          done
+          echo "last reviewed commit: ${last:-none}"
+          echo "sha=$last" >> "$GITHUB_OUTPUT"
+
+      # The session cannot read review threads, and after a rebase it reviews it all again.
+      # The newest 40, cut to length, so that a long history still fits in the prompt.
+      - name: List the findings already posted
+        id: posted
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/comments?per_page=100" |
+            jq -r '[.[][] | select(.user.login == "github-actions[bot]")]
+              | "count=\(map(select(.original_commit_id == env.HEAD_SHA)) | length)",
+                "list=\(.[-40:] | reverse | map("\(.path[0:160]):\(.line // .original_line // "?"): \(.body[0:300])") | tojson)"' \
+            >> "$GITHUB_OUTPUT"
+
+      # Ubuntu 24.04 keeps bubblewrap from making a namespace until the setting is changed.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap socat
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - id: review
+        env:
+          HAS_KEY: ${{ secrets.ENV_DUMMY }}
+          LAST: ${{ steps.reviewed.outputs.sha }}
+        run: |
+          echo "PROBE ref=$GITHUB_REF key_length=${#HAS_KEY} last=${LAST:-none} root=$(cat MARKER) pr=$(cat pr/MARKER) root_is_main=$(test "$(git rev-parse HEAD)" = "$GITHUB_SHA" && echo yes)"
+          git diff --stat "main...${{ github.event.pull_request.head.sha }}" | tail -1
+          echo 'structured_output={"summary":"stand-in","findings":0}' >> "$GITHUB_OUTPUT"
+
+      # A finding without its comment would be lost, so the run fails then, and the next one
+      # reads these changes again. Only comments on this commit count: a re-run of another one
+      # may be posting too.
+      - name: Post the summary and count the comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SUMMARY: ${{ fromJSON(steps.review.outputs.structured_output || '{}').summary }}
+          FINDINGS: ${{ fromJSON(steps.review.outputs.structured_output || '{}').findings }}
+          BEFORE: ${{ steps.posted.outputs.count }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          test -n "$SUMMARY"
+          printf '%s\n' "$SUMMARY" | gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file -
+          after=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .original_commit_id == env.HEAD_SHA) | .id' | wc -l)
+          echo "findings: $FINDINGS, new comments: $((after - BEFORE))"
+          test "$((after - BEFORE))" -ge "$FINDINGS" || {
+            echo "::error::Not every finding was posted on its line; see the summary"
+            exit 1
+          }
