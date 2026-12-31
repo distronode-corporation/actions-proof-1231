@@ -1,0 +1,31 @@
+name: reusable
+on: workflow_call
+permissions: {}
+jobs:
+  called_quiet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: claude-review
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+      - name: Probe
+        env:
+          ENV_DUMMY: ${{ secrets.ENV_DUMMY }}
+          REPO_DUMMY: ${{ secrets.REPO_DUMMY }}
+        run: echo "PROBE file=MAIN case=called_quiet ref=$GITHUB_REF env_secret_length=${#ENV_DUMMY} repo_secret_length=${#REPO_DUMMY}"
+
+  called_deploys:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: claude-review
+    permissions:
+      contents: read
+    steps:
+      - name: Probe
+        env:
+          ENV_DUMMY: ${{ secrets.ENV_DUMMY }}
+          REPO_DUMMY: ${{ secrets.REPO_DUMMY }}
+        run: echo "PROBE file=MAIN case=called_deploys ref=$GITHUB_REF env_secret_length=${#ENV_DUMMY} repo_secret_length=${#REPO_DUMMY}"

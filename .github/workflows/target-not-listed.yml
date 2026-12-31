@@ -1,0 +1,21 @@
+name: target-not-listed
+run-name: "target-not-listed #${{ github.event.pull_request.number }} at ${{ github.event.pull_request.head.sha }}"
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+permissions: {}
+jobs:
+  must_not_run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: claude-review
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+      - name: Probe
+        env:
+          ENV_DUMMY: ${{ secrets.ENV_DUMMY }}
+          REPO_DUMMY: ${{ secrets.REPO_DUMMY }}
+        run: echo "PROBE file=MAIN case=must_not_run ref=$GITHUB_REF env_secret_length=${#ENV_DUMMY} repo_secret_length=${#REPO_DUMMY}"
